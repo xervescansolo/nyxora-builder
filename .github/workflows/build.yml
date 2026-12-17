@@ -1,0 +1,239 @@
+name: Build Nyxora Builder (all Minecraft versions)
+
+# Zero-setup mode: a repo that contains ONLY this file + the project .zip works.
+# The workflow finds the zip, unpacks it, and builds every Minecraft version.
+# Normal mode: if the repo contains no zip, it builds the repo itself.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Optional comma-separated Minecraft versions (empty = all in mod.yml). Example: 1.21.8,1.21.11"
+        required: false
+        default: ""
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- unpack + analyze + plan
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      supported: ${{ steps.detect.outputs.supported }}
+      loader: ${{ steps.detect.outputs.loader }}
+      build_system: ${{ steps.detect.outputs.build_system }}
+      mod_version: ${{ steps.matrix.outputs.mod_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project (auto-extract the uploaded ZIP)
+        run: |
+          set -e
+          ZIP=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' -not -path './proj/*' -not -path './_unzip/*' | head -n1)
+          rm -rf _unzip proj
+          if [ -n "$ZIP" ]; then
+            echo "Found project archive: $ZIP"
+            mkdir _unzip
+            unzip -q "$ZIP" -d _unzip
+            MARK=$(find _unzip -maxdepth 4 \( -name build.gradle -o -name build.gradle.kts \) -not -path '*/__MACOSX/*' | head -n1)
+            if [ -z "$MARK" ]; then echo "::error::No build.gradle found inside $ZIP"; exit 1; fi
+            SRC=$(dirname "$MARK")
+          else
+            echo "No ZIP in the repository - building the repository itself."
+            SRC=.
+          fi
+          mkdir proj
+          tar -C "$SRC" --exclude=./proj --exclude=./_unzip --exclude=./.git -cf - . | tar -C proj -xf -
+          ls -la proj
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyyaml
+
+      - name: Analyze source (detect loader and build system)
+        id: detect
+        run: python proj/tools/detect_source.py
+
+      - name: Generate per-version configurations
+        id: matrix
+        env:
+          ONLY: ${{ github.event.inputs.versions }}
+          SUPPORTED: ${{ steps.detect.outputs.supported }}
+        run: |
+          python proj/tools/resolve_versions.py --matrix > matrix.json
+          python - <<'PY'
+          import json, os
+          m = json.load(open("matrix.json"))
+          only = [v.strip() for v in os.environ.get("ONLY", "").split(",") if v.strip()]
+          if only:
+              m["include"] = [r for r in m["include"] if r["mc"] in only]
+          if os.environ.get("SUPPORTED") != "true":
+              m["include"] = []
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(m) + "\n")
+              f.write("mod_version=" + (m["include"][0]["mod_version"] if m["include"] else "0") + "\n")
+          print(json.dumps(m, indent=1))
+          PY
+
+      - name: Share unpacked project with the build jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: project
+          path: proj
+          include-hidden-files: true
+          retention-days: 1
+
+      - name: Stop when loader is unsupported
+        if: steps.detect.outputs.supported != 'true'
+        run: echo "::error::Detected loader=${{ steps.detect.outputs.loader }} build=${{ steps.detect.outputs.build_system }}; this workflow builds Fabric + Gradle projects."
+
+  # ---------------------------------------------------------------- real per-version compile
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.supported == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: Minecraft ${{ matrix.mc }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+          path: proj
+
+      - name: Record unresolved dependencies
+        if: matrix.resolved == false
+        env:
+          ERR: ${{ matrix.error }}
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os
+          json.dump({"mc": "${{ matrix.mc }}", "status": "failed",
+                     "reason": os.environ["ERR"]}, open("out/status-${{ matrix.mc }}.json", "w"))
+          PY
+
+      - name: Set up Java ${{ matrix.java }}
+        if: matrix.resolved
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Set up Gradle ${{ matrix.gradle }}
+        if: matrix.resolved
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ matrix.gradle }}
+
+      - name: Compile for Minecraft ${{ matrix.mc }}
+        id: compile
+        if: matrix.resolved
+        continue-on-error: true
+        working-directory: proj
+        run: |
+          set -o pipefail
+          gradle clean build --no-daemon --stacktrace \
+            -Pmc_version=${{ matrix.mc }} \
+            -Pjava_version=${{ matrix.java }} \
+            -Ploom_version=${{ matrix.loom }} \
+            -Pcompat_variant=${{ matrix.compat }} \
+            -Pyarn_mappings=${{ matrix.yarn }} \
+            -Ploader_version=${{ matrix.loader }} \
+            -Pfabric_api_version=${{ matrix.fabric_api }} \
+            -Pmod_version=${{ matrix.mod_version }} \
+            2>&1 | tee build.log
+
+      - name: Show last build log lines on failure
+        if: always() && steps.compile.outcome == 'failure'
+        run: tail -n 60 proj/build.log
+
+      - name: Validate jar
+        id: validate
+        if: matrix.resolved && steps.compile.outcome == 'success'
+        continue-on-error: true
+        working-directory: proj
+        run: |
+          JAR=$(ls build/libs/*.jar | grep -v -E -- '-(sources|dev)\.jar$' | head -n1)
+          test -n "$JAR"
+          python3 tools/validate_jar.py "$JAR" "${{ matrix.mc }}" "${{ matrix.java }}"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$JAR" "$GITHUB_WORKSPACE/out/"
+          echo "jar=$(basename "$JAR")" >> "$GITHUB_OUTPUT"
+
+      - name: Write status
+        if: always() && matrix.resolved
+        env:
+          COMPILE: ${{ steps.compile.outcome }}
+          VALIDATE: ${{ steps.validate.outcome }}
+          JAR: ${{ steps.validate.outputs.jar }}
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import json, os
+          ok = os.environ["COMPILE"] == "success" and os.environ["VALIDATE"] == "success"
+          reason = ""
+          if not ok:
+              reason = "compilation failed" if os.environ["COMPILE"] != "success" else "jar validation failed"
+              try:
+                  lines = open("proj/build.log").read().splitlines()
+                  msg = ""
+                  for i, l in enumerate(lines):
+                      if "What went wrong" in l:
+                          msg = next((x.strip() for x in lines[i + 1:i + 8] if x.strip()), "")
+                          break
+                  if not msg:
+                      errs = [l.strip() for l in lines if "error:" in l]
+                      msg = errs[0] if errs else ""
+                  if msg: reason += ": " + msg[:220].replace("|", "/")
+              except OSError:
+                  pass
+          json.dump({"mc": "${{ matrix.mc }}", "status": "success" if ok else "failed",
+                     "jar": os.environ.get("JAR") if ok else None, "reason": reason},
+                    open("out/status-${{ matrix.mc }}.json", "w"))
+          PY
+
+      - name: Upload build result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.mc }}
+          path: out/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- one ZIP + report
+  package:
+    needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+          path: proj
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: artifacts
+      - name: Create ZIP archive and build report
+        env:
+          NOTE: "Loader: ${{ needs.prepare.outputs.loader }} | Build system: ${{ needs.prepare.outputs.build_system }} | Commit: ${{ github.sha }}"
+        run: |
+          mkdir -p dist artifacts
+          python3 proj/tools/report.py artifacts dist "${{ needs.prepare.outputs.mod_version }}" "$NOTE"
+          cat dist/BUILD_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload ZIP archive (all successful JARs + report)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NyxoraBuilder-all-versions
+          path: dist/
